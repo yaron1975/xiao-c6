@@ -1,0 +1,50 @@
+name: Build XIAO ESP32-C6 Merged Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Configure ESP32 Core 3.x & Libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.1.1
+          arduino-cli lib install "NimBLE-Arduino@2.1.2" "U8g2@2.35.30"
+
+      - name: Compile XIAO ESP32-C6 Firmware
+        run: |
+          mkdir -p build
+          arduino-cli compile \
+            --fqbn esp32:esp32:XIAO_ESP32C6 \
+            --build-path ./build \
+            ./xiao_c6_tag_monitor
+
+      - name: Create Single Merged Binary (Flash at 0x0)
+        run: |
+          ESPTOOL=$(find ~/.arduino15/packages/esp32/tools/esptool_py -name "esptool" -o -name "esptool.py" | head -n 1)
+          BOOT_APP0=$(find ~/.arduino15/packages/esp32/hardware/esp32 -name "boot_app0.bin" | head -n 1)
+          echo "Using esptool: $ESPTOOL"
+          "$ESPTOOL" --chip esp32c6 merge_bin -o xiao_c6_merged.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
+            0x0 ./build/xiao_c6_tag_monitor.ino.bootloader.bin \
+            0x8000 ./build/xiao_c6_tag_monitor.ino.partitions.bin \
+            0xe000 "$BOOT_APP0" \
+            0x10000 ./build/xiao_c6_tag_monitor.ino.bin
+
+      - name: Upload Ready-to-Flash Firmware Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiao-esp32c6-merged-firmware
+          path: xiao_c6_merged.bin
