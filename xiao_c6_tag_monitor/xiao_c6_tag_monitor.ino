@@ -46,7 +46,7 @@ constexpr uint32_t HOLD_MS              = 3000;
 constexpr uint32_t CLICK_MS             = 450;
 constexpr uint32_t VISIBLE_MS           = 5000;
 constexpr uint32_t STARTUP_MS           = 15000;
-uint32_t           missingMs            = 15000;
+uint32_t           missingMs            = 20000;
 constexpr uint32_t SCAN_WINDOW_MS       = 2000;
 uint32_t           sleepIntervalMs      = 4000;
 uint32_t           oledAutoOffMs        = 15000;
@@ -166,7 +166,6 @@ volatile bool scanBusy = false;
 volatile bool scanFinished = false;
 uint32_t scanStartedAt = 0;
 uint32_t scansCompletedThisBoot = 0;
-uint8_t confirmScansThisBoot = 0;
 uint32_t lastUsbSeenMs = 0;
 volatile uint32_t bleRxTotal = 0;
 volatile uint32_t dumpAllUntil = 0;
@@ -1324,9 +1323,10 @@ void loop() {
     }
     const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
     const bool scanActive = scanReportUntil && (int32_t)(scanReportUntil - now) > 0;
-    // Smart anti-false-alarm check: if any active tag was missed (AGE >= 50% of missingMs),
-    // run up to 2 quick passive confirmation scans before sleeping instead of letting it cross missingMs.
-    const bool needConfirmScan = rosterLocked && previousMissing == 0 && worstAge >= (missingMs / 2) && confirmScansThisBoot < 2;
+    // Smart anti-false-alarm check: if any active tag reaches 50% of missingMs (e.g. >= 10s),
+    // stay awake and scan continuously (active scan for maximum catch rate) until that slow tag
+    // is heard again (then immediately return to 0.02 mA Deep Sleep) or it truly crosses missingMs.
+    const bool needConfirmScan = rosterLocked && previousMissing == 0 && worstAge >= (missingMs / 2);
     const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive || scanActive || needConfirmScan;
     const bool oledReadyForSleep = !oledPresent || oledSleeping;
     const bool canPeriodicSleep =
@@ -1339,8 +1339,7 @@ void loop() {
       const uint32_t jitterMs = (uint32_t)(esp_random() % 350U);
       enterPeriodicSleepWindow(sleepIntervalMs + jitterMs);
     } else if (needsFastScan || (int32_t)(now - lastScanEnd) >= (int32_t)sleepIntervalMs) {
-      if (needConfirmScan) ++confirmScansThisBoot;
-      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || scanActive || (usbAttached && regCount == 0);
+      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || scanActive || needConfirmScan || (usbAttached && regCount == 0);
       startScanBurst(active, SCAN_WINDOW_MS);
       lastScanEnd = nowMs();
     }
