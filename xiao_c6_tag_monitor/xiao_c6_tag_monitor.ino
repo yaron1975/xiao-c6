@@ -93,6 +93,7 @@ constexpr int MAX_NEARBY = 30;
 char registered[MAX_SLOTS][18] = {};
 struct SeenTag {
   char mac[18];
+  char name[20];
   uint32_t seen;
   int8_t rssi;
   bool isIBeacon;
@@ -131,6 +132,8 @@ bool oledSleeping = false;
 bool oledPresent = false;
 bool bleInitialized = false;
 volatile bool scanBusy = false;
+volatile uint32_t bleRxTotal = 0;
+volatile uint32_t dumpAllUntil = 0;
 SemaphoreHandle_t guard = nullptr;
 BLEScan* scanner = nullptr;
 
@@ -285,33 +288,34 @@ bool matchesIBeacon(BLEAdvertisedDevice& dev) {
 
 class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice dev) override {
+    ++bleRxTotal;
     char mac[18];
     snprintf(mac, sizeof(mac), "%s", dev.getAddress().toString().c_str());
 
+    String devName = dev.haveName() ? dev.getName() : "";
+    const bool isIbc = matchesIBeacon(dev);
+    const uint32_t now = nowMs();
+
+    if (dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0 && Serial && Serial.availableForWrite() >= 64) {
+      Serial.printf("RAW %s RSSI=%d NAME='%s' IBEACON=%d\n",
+                    mac, (int)dev.getRSSI(), devName.c_str(), isIbc ? 1 : 0);
+    }
+
     const bool known = isRegistered(mac);
     bool match = known;
-    bool ibeacon = false;
+    bool ibeacon = isIbc;
 
     if (!match) {
       if (TAG_MODE == 0 || TAG_MODE == 2) {
-        if (dev.haveName()) {
-          String name = dev.getName();
-          if (name.startsWith(TAG_NAME_PREFIX)) match = true;
-        }
+        if (devName.length() && devName.startsWith(TAG_NAME_PREFIX)) match = true;
       }
       if (!match && (TAG_MODE == 1 || TAG_MODE == 2)) {
-        if (matchesIBeacon(dev)) {
-          match = true;
-          ibeacon = true;
-        }
+        if (isIbc) match = true;
       }
-    } else if (matchesIBeacon(dev)) {
-      ibeacon = true;
     }
 
     if (!match) return;
 
-    const uint32_t now = nowMs();
     if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
       int found = -1, freeIndex = -1;
       for (int i = 0; i < MAX_NEARBY; ++i) {
@@ -323,6 +327,9 @@ class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       if (found < 0) found = freeIndex;
       if (found >= 0) {
         snprintf(nearby[found].mac, sizeof(nearby[found].mac), "%s", mac);
+        if (devName.length()) {
+          snprintf(nearby[found].name, sizeof(nearby[found].name), "%s", devName.c_str());
+        }
         nearby[found].seen = now;
         nearby[found].rssi = (int8_t)dev.getRSSI();
         nearby[found].isIBeacon = ibeacon;
@@ -351,7 +358,7 @@ void enableRfSwitch(bool on) {
 void initBle() {
   if (bleInitialized) return;
   enableRfSwitch(true);
-  delay(2);
+  delay(50);
   BLEDevice::init("");
   scanner = BLEDevice::getScan();
   scanner->setAdvertisedDeviceCallbacks(&scanCallbacks, true);
@@ -649,6 +656,26 @@ void handleSerialCommands() {
       }
     }
     if (!count) Serial.println("I2C: NO DEVICE FOUND (check D4=SDA, D5=SCL, 3V3, GND)");
+  } else if (line.equalsIgnoreCase("SCAN")) {
+    const uint32_t now = nowMs();
+    int found = 0;
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
+      for (int i = 0; i < MAX_NEARBY; ++i) {
+        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) {
+          Serial.printf("TAG %s RSSI=%d NAME='%s' IBEACON=%d SAVED=%d\n",
+                        nearby[i].mac, (int)nearby[i].rssi, nearby[i].name,
+                        nearby[i].isIBeacon ? 1 : 0, isRegistered(nearby[i].mac) ? 1 : 0);
+          ++found;
+        }
+      }
+      xSemaphoreGive(guard);
+    }
+    if (!found) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL to see all BLE devices.\n", (unsigned long)bleRxTotal);
+    else Serial.println("Use: ADD 1 <MAC> (or just ADD 1 if only 1 new tag)");
+  } else if (line.equalsIgnoreCase("SCANALL")) {
+    dumpAllUntil = nowMs() + 4000;
+    if (!scanBusy) startScanBurst(true, 3000);
+    Serial.println("SCANALL 4s...");
   } else if (line.equalsIgnoreCase("LIST")) {
     for (int i = 0; i < MAX_SLOTS; ++i) {
       if (registered[i][0]) {
@@ -680,17 +707,37 @@ void handleSerialCommands() {
     } else Serial.println("ERR RANGE: 0..120 sec");
   } else if (line.startsWith("ADD ") || line.startsWith("add ")) {
     int sp = line.indexOf(' ', 4);
-    if (sp > 4) {
-      int idx = line.substring(4, sp).toInt() - 1;
-      String mac = line.substring(sp + 1);
-      mac.trim();
-      if (idx >= 0 && idx < MAX_SLOTS && mac.length() == 17) {
-        char key[8];
-        snprintf(key, sizeof(key), "tag%d", idx + 1);
-        prefs.putString(key, mac);
-        snprintf(registered[idx], sizeof(registered[idx]), "%s", mac.c_str());
-        Serial.printf("OK SAVED S%d %s\n", idx + 1, registered[idx]);
-      } else Serial.println("ERR FORMAT: ADD <1-10> <AA:BB:CC:DD:EE:FF>");
+    int idx = (sp > 4 ? line.substring(4, sp).toInt() : line.substring(4).toInt()) - 1;
+    String mac = sp > 4 ? line.substring(sp + 1) : "";
+    mac.trim();
+    if (idx >= 0 && idx < MAX_SLOTS && mac.length() == 0) {
+      // Auto-pick single unseen nearby matching tag
+      const uint32_t now = nowMs();
+      int cand = 0;
+      char picked[18] = {};
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < MAX_NEARBY; ++i) {
+          if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000 && !isRegistered(nearby[i].mac)) {
+            ++cand;
+            snprintf(picked, sizeof(picked), "%s", nearby[i].mac);
+          }
+        }
+        xSemaphoreGive(guard);
+      }
+      if (cand == 1) mac = String(picked);
+      else Serial.printf("ERR: %s (run SCAN then ADD %d <MAC>)\n", cand ? "MANY NEW TAGS" : "NO NEW TAG", idx + 1);
+    }
+    if (idx >= 0 && idx < MAX_SLOTS && mac.length() == 17) {
+      char key[8];
+      snprintf(key, sizeof(key), "tag%d", idx + 1);
+      prefs.putString(key, mac);
+      snprintf(registered[idx], sizeof(registered[idx]), "%s", mac.c_str());
+      tracked[idx] = Tracking{};
+      tracked[idx].active = true;
+      tracked[idx].lastSeen = nowMs();
+      Serial.printf("OK SAVED S%d %s (ACTIVE NOW)\n", idx + 1, registered[idx]);
+    } else if (mac.length() != 0) {
+      Serial.println("ERR FORMAT: ADD <1-10> <AA:BB:CC:DD:EE:FF>");
     }
   } else if (line.startsWith("DEL ") || line.startsWith("del ")) {
     int idx = line.substring(4).toInt() - 1;
@@ -703,7 +750,7 @@ void handleSerialCommands() {
       Serial.printf("OK DELETED S%d\n", idx + 1);
     }
   } else {
-    Serial.println("CMDS: STATUS | I2C | LIST | ADD <1-10> <MAC> | DEL <1-10> | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
+    Serial.println("CMDS: STATUS | SCAN | SCANALL | LIST | ADD <1-10> [MAC] | DEL <1-10> | I2C | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
   }
 }
 
@@ -808,10 +855,16 @@ void loop() {
   static uint32_t lastUsbBeat = 0;
   if (ENABLE_SERIAL_CONFIG && usb_serial_jtag_is_connected() && Serial && (int32_t)(now - lastUsbBeat) >= 3000) {
     lastUsbBeat = now;
-    int activeCnt = 0;
+    int activeCnt = 0, seenCnt = 0;
     for (int i = 0; i < MAX_SLOTS; ++i) if (tracked[i].active) ++activeCnt;
-    Serial.printf("ALIVE OLED=%d LOCKED=%d ACTIVE=%d MISSING=0x%X BAT=%.2fV\n",
-                  oledPresent ? 1 : 0, rosterLocked ? 1 : 0, activeCnt, previousMissing, batteryVoltage);
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(20)) == pdTRUE) {
+      for (int i = 0; i < MAX_NEARBY; ++i) {
+        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) ++seenCnt;
+      }
+      xSemaphoreGive(guard);
+    }
+    Serial.printf("ALIVE OLED=%d BLE=%lu SEEN=%d ACTIVE=%d MISSING=0x%X BAT=%.2fV\n",
+                  oledPresent ? 1 : 0, (unsigned long)bleRxTotal, seenCnt, activeCnt, previousMissing, batteryVoltage);
   }
 
   // 3. Tracking & Alarm evaluation
@@ -839,7 +892,10 @@ void loop() {
   // 5. Duty-Cycled BLE Scan & Light Sleep Scheduler
   const bool scanning = bleInitialized && scanBusy;
   if (!scanning) {
-    const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0;
+    int regCount = 0;
+    for (int i = 0; i < MAX_SLOTS; ++i) if (registered[i][0]) ++regCount;
+    const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
+    const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive;
     const bool usbAttached = usb_serial_jtag_is_connected();
     const bool canLightSleep =
       USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME && !held && clicks == 0 && !Serial.available();
@@ -850,7 +906,7 @@ void loop() {
       startScanBurst(!PASSIVE_TRACKING, SCAN_WINDOW_MS);
       lastScanEnd = nowMs();
     } else if (needsFastScan || (int32_t)(now - lastScanEnd) >= (int32_t)sleepIntervalMs) {
-      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING;
+      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || (usbAttached && regCount == 0);
       startScanBurst(active, SCAN_WINDOW_MS);
       lastScanEnd = nowMs();
     }
