@@ -56,7 +56,7 @@ constexpr bool     ENABLE_SERIAL_CONFIG = true;
 constexpr bool     DEBUG_LOG            = false;
 
 // Tag Detection Mode: 0 = Name prefix only, 1 = iBeacon only, 2 = Both
-constexpr uint8_t  TAG_MODE             = 2;
+constexpr uint8_t  TAG_MODE             = 0;
 constexpr char     TAG_NAME_PREFIX[]    = "CityFinder";
 constexpr char     IBEACON_UUID_FILTER[] = "";
 
@@ -132,10 +132,24 @@ bool oledSleeping = false;
 bool oledPresent = false;
 bool bleInitialized = false;
 volatile bool scanBusy = false;
+volatile bool scanFinished = false;
+uint32_t scanStartedAt = 0;
+uint32_t lastUsbSeenMs = 0;
 volatile uint32_t bleRxTotal = 0;
 volatile uint32_t dumpAllUntil = 0;
+constexpr int MAX_RAW_DUMP = 16;
+SeenTag rawDump[MAX_RAW_DUMP] = {};
+int rawDumpCount = 0;
 SemaphoreHandle_t guard = nullptr;
 BLEScan* scanner = nullptr;
+
+bool isUsbAttached(uint32_t now) {
+  if (usb_serial_jtag_is_connected() || (bool)Serial) {
+    lastUsbSeenMs = now;
+    return true;
+  }
+  return lastUsbSeenMs != 0 && (int32_t)(now - lastUsbSeenMs) < 5000;
+}
 
 float batteryVoltage = 0;
 bool batteryValid = false, batteryLow = false, batteryPending = false;
@@ -296,9 +310,22 @@ class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     const bool isIbc = matchesIBeacon(dev);
     const uint32_t now = nowMs();
 
-    if (dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0 && Serial && Serial.availableForWrite() >= 64) {
-      Serial.printf("RAW %s RSSI=%d NAME='%s' IBEACON=%d\n",
-                    mac, (int)dev.getRSSI(), devName.c_str(), isIbc ? 1 : 0);
+    if (dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0) {
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(10)) == pdTRUE) {
+        bool exists = false;
+        for (int i = 0; i < rawDumpCount; ++i) {
+          if (strcasecmp(rawDump[i].mac, mac) == 0) { exists = true; break; }
+        }
+        if (!exists && rawDumpCount < MAX_RAW_DUMP) {
+          snprintf(rawDump[rawDumpCount].mac, sizeof(rawDump[rawDumpCount].mac), "%s", mac);
+          snprintf(rawDump[rawDumpCount].name, sizeof(rawDump[rawDumpCount].name), "%s", devName.c_str());
+          rawDump[rawDumpCount].rssi = (int8_t)dev.getRSSI();
+          rawDump[rawDumpCount].isIBeacon = isIbc;
+          rawDump[rawDumpCount].seen = now;
+          ++rawDumpCount;
+        }
+        xSemaphoreGive(guard);
+      }
     }
 
     const bool known = isRegistered(mac);
@@ -307,7 +334,10 @@ class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 
     if (!match) {
       if (TAG_MODE == 0 || TAG_MODE == 2) {
-        if (devName.length() && devName.startsWith(TAG_NAME_PREFIX)) match = true;
+        if (devName.length() &&
+            strncasecmp(devName.c_str(), TAG_NAME_PREFIX, strlen(TAG_NAME_PREFIX)) == 0) {
+          match = true;
+        }
       }
       if (!match && (TAG_MODE == 1 || TAG_MODE == 2)) {
         if (isIbc) match = true;
@@ -343,8 +373,8 @@ TagScanCallbacks scanCallbacks;
 
 void onScanComplete(BLEScanResults results) {
   (void)results;
-  if (scanner) scanner->clearResults();
-  scanBusy = false;
+  // Keep BLE callback minimal; clearResults() is executed safely inside loop()
+  scanFinished = true;
 }
 
 void enableRfSwitch(bool on) {
@@ -367,12 +397,13 @@ void initBle() {
   bleInitialized = true;
 }
 
-void stopBleForSleep() {
+void stopBleForDeepSleep() {
   if (!bleInitialized) return;
   if (scanner && scanBusy) {
     scanner->stop();
     scanner->clearResults();
     scanBusy = false;
+    scanFinished = false;
   }
   BLEDevice::deinit(false);
   scanner = nullptr;
@@ -383,10 +414,13 @@ void stopBleForSleep() {
 void startScanBurst(bool activeScan, uint32_t durationMs) {
   if (!bleInitialized) initBle();
   if (!scanner || scanBusy) return;
+  enableRfSwitch(true);
   uint32_t sec = (durationMs + 500) / 1000;
   if (sec < 1) sec = 1;
   scanner->setActiveScan(activeScan);
+  scanFinished = false;
   scanBusy = true;
+  scanStartedAt = nowMs();
   if (!scanner->start(sec, onScanComplete, false)) {
     scanBusy = false;
   }
@@ -534,7 +568,7 @@ void trackingScreen() {
 // -------------------- Deep Sleep & Light Sleep ---------------------------
 void powerOff() {
   stopOutputs();
-  stopBleForSleep();
+  stopBleForDeepSleep();
   screen("OFF", "RELEASE");
   uint32_t since = nowMs();
   while (nowMs() - since < 60) {
@@ -552,12 +586,21 @@ void powerOff() {
 
 void enterLightSleepWindow(uint32_t sleepMs) {
   if (sleepMs < 50) return;
-  stopBleForSleep();
+  if (scanner && scanBusy) {
+    scanner->stop();
+    scanner->clearResults();
+    scanBusy = false;
+    scanFinished = false;
+  }
+  enableRfSwitch(false);
+  delay(5);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)sleepMs * 1000ULL);
   gpio_wakeup_enable((gpio_num_t)PIN_BUTTON, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();
+  enableRfSwitch(true);
+  delay(10);
   // If woken by button press, register activity immediately
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
     wakeUi();
@@ -673,6 +716,10 @@ void handleSerialCommands() {
     if (!found) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL to see all BLE devices.\n", (unsigned long)bleRxTotal);
     else Serial.println("Use: ADD 1 <MAC> (or just ADD 1 if only 1 new tag)");
   } else if (line.equalsIgnoreCase("SCANALL")) {
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
+      rawDumpCount = 0;
+      xSemaphoreGive(guard);
+    }
     dumpAllUntil = nowMs() + 4000;
     if (!scanBusy) startScanBurst(true, 3000);
     Serial.println("SCANALL 4s...");
@@ -775,6 +822,7 @@ void setup() {
     delay(140);
   }
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(10); // Short non-zero TX timeout (avoids HWCDC 0ms bug & host stalls)
   Wire.begin(PIN_SDA, PIN_SCL);
   probeOled(); // Safe on bare board: skips OLED calls if no display responds at 0x3C/0x3D
   if (Serial) Serial.printf("XIAO C6 BOOT OK OLED=%d\n", oledPresent ? 1 : 0);
@@ -834,6 +882,22 @@ void setup() {
 void loop() {
   uint32_t now = nowMs();
 
+  // 0. Safely complete async BLE scan outside callback context
+  if (scanFinished) {
+    scanFinished = false;
+    if (scanner) scanner->clearResults();
+    scanBusy = false;
+    lastScanEnd = now;
+  } else if (scanBusy && (int32_t)(now - scanStartedAt) > 10000) {
+    // Safety recovery if scan completion callback was missed
+    if (scanner) {
+      scanner->stop();
+      scanner->clearResults();
+    }
+    scanBusy = false;
+    lastScanEnd = now;
+  }
+
   // 1. Debounced single-button reader
   const bool raw = digitalRead(PIN_BUTTON);
   if (raw != rawPrevious) { rawPrevious = raw; changedAt = now; }
@@ -850,10 +914,26 @@ void loop() {
     handleClicks(n);
   }
 
-  // 2. USB Serial commands & live heartbeat (only while plugged into PC USB)
+  // 2. USB Serial commands, SCANALL printouts & live heartbeat (only while plugged into PC USB)
+  const bool usbAttached = isUsbAttached(now);
   handleSerialCommands();
+  if (dumpAllUntil && (int32_t)(now - dumpAllUntil) >= 0) {
+    dumpAllUntil = 0;
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
+      for (int i = 0; i < rawDumpCount; ++i) {
+        if (Serial && Serial.availableForWrite() >= 64) {
+          Serial.printf("RAW %s RSSI=%d NAME='%s' IBEACON=%d\n",
+                        rawDump[i].mac, (int)rawDump[i].rssi, rawDump[i].name, rawDump[i].isIBeacon ? 1 : 0);
+        }
+      }
+      if (rawDumpCount == 0 && Serial) Serial.println("SCANALL: 0 DEVICES");
+      rawDumpCount = 0;
+      xSemaphoreGive(guard);
+    }
+  }
   static uint32_t lastUsbBeat = 0;
-  if (ENABLE_SERIAL_CONFIG && usb_serial_jtag_is_connected() && Serial && (int32_t)(now - lastUsbBeat) >= 3000) {
+  if (ENABLE_SERIAL_CONFIG && usbAttached && Serial && Serial.availableForWrite() >= 64 &&
+      (int32_t)(now - lastUsbBeat) >= 3000) {
     lastUsbBeat = now;
     int activeCnt = 0, seenCnt = 0;
     for (int i = 0; i < MAX_SLOTS; ++i) if (tracked[i].active) ++activeCnt;
@@ -896,7 +976,6 @@ void loop() {
     for (int i = 0; i < MAX_SLOTS; ++i) if (registered[i][0]) ++regCount;
     const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
     const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive;
-    const bool usbAttached = usb_serial_jtag_is_connected();
     const bool canLightSleep =
       USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME && !held && clicks == 0 && !Serial.available();
 
