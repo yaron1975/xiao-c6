@@ -69,9 +69,26 @@ constexpr float BAT_RECOVER_V   = 3.55f;
 U8G2_SSD1306_72X40_ER_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
 Preferences prefs;
 
+// Persistent RTC state across ultra-low-power periodic Deep Sleep cycles
+enum RtcSleepMode : uint8_t { RTC_COLD_BOOT = 0, RTC_POWERED_OFF = 1, RTC_POLL_SLEEP = 2 };
+struct RtcTrackSlot {
+  uint8_t active;
+  uint8_t missing;
+  uint32_t lastSeen;
+};
+RTC_DATA_ATTR uint8_t      rtcSleepMode;
+RTC_DATA_ATTR uint32_t     rtcClockMs;
+RTC_DATA_ATTR uint8_t      rtcRosterLocked;
+RTC_DATA_ATTR uint8_t      rtcOledSleeping;
+RTC_DATA_ATTR uint8_t      rtcOledPresent;
+RTC_DATA_ATTR float        rtcBatVoltage;
+RTC_DATA_ATTR uint8_t      rtcBatValid;
+RTC_DATA_ATTR uint8_t      rtcBatLow;
+RTC_DATA_ATTR RtcTrackSlot rtcTracked[10];
+
 static inline uint32_t nowMs() {
-  // Monotonic millisecond clock that stays accurate across Light Sleep
-  return (uint32_t)(esp_timer_get_time() / 1000ULL);
+  // Monotonic millisecond clock that stays continuous across Periodic Deep Sleep
+  return rtcClockMs + (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
 void debugLog(const char* format, ...) {
@@ -130,10 +147,12 @@ uint8_t motorDuty = 0, buzzerDuty = 0;
 uint32_t lastUi = 0, lastTracking = 0, lastScanEnd = 0;
 bool oledSleeping = false;
 bool oledPresent = false;
+bool oledBusReady = false;
 bool bleInitialized = false;
 volatile bool scanBusy = false;
 volatile bool scanFinished = false;
 uint32_t scanStartedAt = 0;
+uint32_t scansCompletedThisBoot = 0;
 uint32_t lastUsbSeenMs = 0;
 volatile uint32_t bleRxTotal = 0;
 volatile uint32_t dumpAllUntil = 0;
@@ -173,6 +192,10 @@ void setOutputs(uint8_t motor, uint8_t buzzer) {
 void stopOutputs() { setOutputs(0, 0); }
 
 bool probeOled() {
+  if (!oledBusReady) {
+    Wire.begin(PIN_SDA, PIN_SCL);
+    oledBusReady = true;
+  }
   Wire.setTimeOut(50);
   const uint8_t addrs[2] = {0x3C, 0x3D};
   for (uint8_t addr : addrs) {
@@ -190,7 +213,13 @@ bool probeOled() {
 }
 
 void setOledSleep(bool sleep) {
-  if (!oledPresent || sleep == oledSleeping) return;
+  if (!oledPresent) return;
+  if (!sleep && !oledBusReady) {
+    probeOled();
+    oledSleeping = false;
+    return;
+  }
+  if (!oledBusReady || sleep == oledSleeping) return;
   oled.setPowerSave(sleep ? 1 : 0);
   oledSleeping = sleep;
   debugLog("OLED=%s\n", sleep ? "OFF" : "ON");
@@ -260,7 +289,8 @@ void updateBattery() {
   batteryVoltage = batteryValid ? 0.7f * batteryVoltage + 0.3f * sample : sample;
   batteryValid = true;
   lastBattery = now;
-  if (batteryVoltage < BAT_LOW_V) {
+  // Ignore floating ADC readings (<2.2V) when no LiPo voltage divider is wired yet
+  if (batteryVoltage >= 2.2f && batteryVoltage < BAT_LOW_V) {
     if (!batteryPending) { batteryPending = true; batteryLowAt = now; }
     if (now - batteryLowAt >= 10000 && !batteryLow) {
       batteryLow = true;
@@ -269,7 +299,7 @@ void updateBattery() {
     }
   } else {
     batteryPending = false;
-    if (batteryVoltage >= BAT_RECOVER_V) batteryLow = false;
+    if (batteryVoltage >= BAT_RECOVER_V || batteryVoltage < 2.2f) batteryLow = false;
   }
   debugLog("BAT=%.3fV LOW=%u\n", batteryVoltage, batteryLow);
 }
@@ -566,7 +596,23 @@ void trackingScreen() {
   oled.sendBuffer();
 }
 
-// -------------------- Deep Sleep & Light Sleep ---------------------------
+// -------------------- Deep Sleep & Periodic Poll Sleep -------------------
+void saveRtcTrackingState(uint8_t mode, uint32_t advanceMs) {
+  rtcSleepMode    = mode;
+  rtcClockMs      = nowMs() + advanceMs;
+  rtcRosterLocked = rosterLocked ? 1 : 0;
+  rtcOledSleeping = oledSleeping ? 1 : 0;
+  rtcOledPresent  = oledPresent ? 1 : 0;
+  rtcBatVoltage   = batteryVoltage;
+  rtcBatValid     = batteryValid ? 1 : 0;
+  rtcBatLow       = batteryLow ? 1 : 0;
+  for (int i = 0; i < MAX_SLOTS; ++i) {
+    rtcTracked[i].active   = tracked[i].active ? 1 : 0;
+    rtcTracked[i].missing  = tracked[i].missing ? 1 : 0;
+    rtcTracked[i].lastSeen = tracked[i].lastSeen;
+  }
+}
+
 void powerOff() {
   stopOutputs();
   stopBleForSleep();
@@ -577,26 +623,29 @@ void powerOff() {
     delay(1);
   }
   setOledSleep(true);
+  saveRtcTrackingState(RTC_POWERED_OFF, 0);
   // Hold RF switch HIGH (powered off) during deep sleep -> ~18 uA total
   gpio_hold_en((gpio_num_t)PIN_RF_ENABLE);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   gpio_pullup_en((gpio_num_t)PIN_BUTTON);
   gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
   esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_BUTTON, ESP_GPIO_WAKEUP_GPIO_LOW);
   esp_deep_sleep_start();
 }
 
-void enterLightSleepWindow(uint32_t sleepMs) {
+void enterPeriodicSleepWindow(uint32_t sleepMs) {
   if (sleepMs < 50) return;
+  stopOutputs();
   stopBleForSleep();
+  // Periodic Deep Sleep drops current to ~0.02 mA and gives a clean BLE init on wake
+  saveRtcTrackingState(RTC_POLL_SLEEP, sleepMs + 150);
+  gpio_hold_en((gpio_num_t)PIN_RF_ENABLE);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)sleepMs * 1000ULL);
-  gpio_wakeup_enable((gpio_num_t)PIN_BUTTON, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
-  esp_light_sleep_start();
-  // If woken by button press, register activity immediately
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
-    wakeUi();
-  }
+  gpio_pullup_en((gpio_num_t)PIN_BUTTON);
+  gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_BUTTON, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_deep_sleep_start();
 }
 
 // -------------------- UI Navigation & USB Serial Config ------------------
@@ -806,21 +855,50 @@ void setup() {
   analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
 
   pinMode(PIN_USER_LED, OUTPUT);
-  // 3 clear boot blinks on built-in yellow LED (GPIO15, active LOW) — runs BEFORE I2C/BLE
-  for (int b = 0; b < 3; ++b) {
-    digitalWrite(PIN_USER_LED, LOW);
-    delay(180);
-    digitalWrite(PIN_USER_LED, HIGH);
-    delay(140);
+  digitalWrite(PIN_USER_LED, HIGH); // Keep LED off by default
+
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  const bool isPollTimerWake = (rtcSleepMode == RTC_POLL_SLEEP && wakeCause == ESP_SLEEP_WAKEUP_TIMER);
+  const bool isPollBtnWake   = (rtcSleepMode == RTC_POLL_SLEEP && wakeCause == ESP_SLEEP_WAKEUP_GPIO);
+  const bool isPowerOnWake   = (rtcSleepMode == RTC_POWERED_OFF && wakeCause == ESP_SLEEP_WAKEUP_GPIO);
+  const bool isColdBoot      = (!isPollTimerWake && !isPollBtnWake);
+
+  if (isColdBoot) {
+    rtcClockMs = 0;
+    rtcSleepMode = RTC_COLD_BOOT;
+    // 3 clear boot blinks on built-in yellow LED (GPIO15, active LOW) on cold boot only
+    for (int b = 0; b < 3; ++b) {
+      digitalWrite(PIN_USER_LED, LOW);
+      delay(180);
+      digitalWrite(PIN_USER_LED, HIGH);
+      delay(140);
+    }
+  } else {
+    // Restore live tracking state from RTC memory
+    rosterLocked   = rtcRosterLocked != 0;
+    oledPresent    = rtcOledPresent != 0;
+    oledSleeping   = isPollBtnWake ? false : (rtcOledSleeping != 0);
+    batteryVoltage = rtcBatVoltage;
+    batteryValid   = rtcBatValid != 0;
+    batteryLow     = rtcBatLow != 0;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+      tracked[i].active   = rtcTracked[i].active != 0;
+      tracked[i].missing  = rtcTracked[i].missing != 0;
+      tracked[i].lastSeen = rtcTracked[i].lastSeen;
+    }
   }
+
   Serial.begin(115200);
   Serial.setTxTimeoutMs(10); // Short non-zero TX timeout (avoids HWCDC 0ms bug & host stalls)
-  Wire.begin(PIN_SDA, PIN_SCL);
-  probeOled(); // Safe on bare board: skips OLED calls if no display responds at 0x3C/0x3D
-  if (Serial) Serial.printf("XIAO C6 BOOT OK OLED=%d\n", oledPresent ? 1 : 0);
 
-  // Require 3-second hold on wake from Deep Sleep (prevents accidental pocket turn-on)
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+  // Skip I2C/OLED wake during silent periodic timer polls while display is asleep
+  if (isColdBoot || isPollBtnWake || (oledPresent && !oledSleeping)) {
+    probeOled();
+  }
+  if (isColdBoot && Serial) Serial.printf("XIAO C6 BOOT OK OLED=%d\n", oledPresent ? 1 : 0);
+
+  // Require 3-second hold ONLY on wake from user-triggered Power Off
+  if (isPowerOnWake) {
     uint32_t start = nowMs(), highAt = 0;
     bool released = false;
     while (nowMs() - start < HOLD_MS) {
@@ -861,25 +939,32 @@ void setup() {
     char key[8];
     snprintf(key, sizeof(key), "tag%d", i + 1);
     snprintf(registered[i], sizeof(registered[i]), "%s", prefs.getString(key, "").c_str());
-    if (registered[i][0]) debugLog("REGISTERED S%d %s\n", i + 1, registered[i]);
+    if (isColdBoot && registered[i][0]) debugLog("REGISTERED S%d %s\n", i + 1, registered[i]);
   }
 
   guard = xSemaphoreCreateMutex();
   startupAt = nowMs();
-  activity = startupAt;
+  activity = isPollTimerWake ? 0 : startupAt;
+  if (isPollBtnWake) {
+    wakeUi();
+  }
   initBle();
-  startScanBurst(true, SCAN_WINDOW_MS);
+  const bool activeFirst = isColdBoot || !rosterLocked || !PASSIVE_TRACKING;
+  startScanBurst(activeFirst, SCAN_WINDOW_MS);
 }
 
 void loop() {
   uint32_t now = nowMs();
 
   // 0. Safely complete async BLE scan outside callback context
+  bool scanJustFinished = false;
   if (scanFinished) {
     scanFinished = false;
     if (scanner) scanner->clearResults();
     scanBusy = false;
+    ++scansCompletedThisBoot;
     lastScanEnd = now;
+    scanJustFinished = true;
   } else if (scanBusy && (int32_t)(now - scanStartedAt) > 10000) {
     // Safety recovery if scan completion callback was missed
     if (scanner) {
@@ -887,7 +972,9 @@ void loop() {
       scanner->clearResults();
     }
     scanBusy = false;
+    ++scansCompletedThisBoot;
     lastScanEnd = now;
+    scanJustFinished = true;
   }
 
   // 1. Debounced single-button reader
@@ -940,7 +1027,7 @@ void loop() {
   }
 
   // 3. Tracking & Alarm evaluation
-  if ((int32_t)(now - lastTracking) >= 25) {
+  if (scanJustFinished || (int32_t)(now - lastTracking) >= 25) {
     lastTracking = now;
     updateTracking();
   }
@@ -961,21 +1048,22 @@ void loop() {
     else screen(notice, "");
   }
 
-  // 5. Duty-Cycled BLE Scan & Light Sleep Scheduler
+  // 5. Duty-Cycled BLE Scan & Periodic Deep Sleep Scheduler
   const bool scanning = bleInitialized && scanBusy;
   if (!scanning) {
     int regCount = 0;
     for (int i = 0; i < MAX_SLOTS; ++i) if (registered[i][0]) ++regCount;
     const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
     const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive;
-    const bool canLightSleep =
-      USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME && !held && clicks == 0 && !Serial.available();
+    const bool oledReadyForSleep = !oledPresent || oledSleeping;
+    const bool canPeriodicSleep =
+      USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME &&
+      !held && clicks == 0 && !Serial.available() &&
+      scansCompletedThisBoot >= 1 && oledReadyForSleep;
 
-    if (canLightSleep && (int32_t)(now - lastScanEnd) >= 20) {
-      // Sleep until next scan cycle (wakes instantly on button press)
-      enterLightSleepWindow(sleepIntervalMs);
-      startScanBurst(!PASSIVE_TRACKING, SCAN_WINDOW_MS);
-      lastScanEnd = nowMs();
+    if (canPeriodicSleep && (int32_t)(now - lastScanEnd) >= 20) {
+      // Enter ultra-low-power periodic Deep Sleep (~0.02 mA); wakes via timer or button
+      enterPeriodicSleepWindow(sleepIntervalMs);
     } else if (needsFastScan || (int32_t)(now - lastScanEnd) >= (int32_t)sleepIntervalMs) {
       const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || (usbAttached && regCount == 0);
       startScanBurst(active, SCAN_WINDOW_MS);
