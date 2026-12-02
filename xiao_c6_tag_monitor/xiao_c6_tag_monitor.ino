@@ -105,7 +105,7 @@ void debugLog(const char* format, ...) {
 
 // -------------------- State & Data Structures ----------------------------
 constexpr int MAX_SLOTS  = 10;
-constexpr int MAX_NEARBY = 30;
+constexpr int MAX_NEARBY = 40;
 
 char registered[MAX_SLOTS][18] = {};
 struct SeenTag {
@@ -158,10 +158,12 @@ volatile bool scanBusy = false;
 volatile bool scanFinished = false;
 uint32_t scanStartedAt = 0;
 uint32_t scansCompletedThisBoot = 0;
+uint8_t confirmScansThisBoot = 0;
 uint32_t lastUsbSeenMs = 0;
 volatile uint32_t bleRxTotal = 0;
 volatile uint32_t dumpAllUntil = 0;
-constexpr int MAX_RAW_DUMP = 16;
+volatile uint32_t scanReportUntil = 0;
+constexpr int MAX_RAW_DUMP = 32;
 SeenTag rawDump[MAX_RAW_DUMP] = {};
 int rawDumpCount = 0;
 SemaphoreHandle_t guard = nullptr;
@@ -775,28 +777,29 @@ void handleSerialCommands() {
     }
     if (!count) Serial.println("I2C: NO DEVICE FOUND (check D4=SDA, D5=SCL, 3V3, GND)");
   } else if (line.equalsIgnoreCase("SCAN")) {
-    const uint32_t now = nowMs();
-    int found = 0;
-    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
-      for (int i = 0; i < MAX_NEARBY; ++i) {
-        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) {
-          Serial.printf("TAG %s RSSI=%d NAME='%s' IBEACON=%d SAVED=%d\n",
-                        nearby[i].mac, (int)nearby[i].rssi, nearby[i].name,
-                        nearby[i].isIBeacon ? 1 : 0, isRegistered(nearby[i].mac) ? 1 : 0);
-          ++found;
-        }
-      }
-      xSemaphoreGive(guard);
+    // Force a 3.5s ACTIVE scan so new unregistered CityFinder tags send their Scan Response name
+    if (scanner && scanBusy) {
+      scanner->stop();
+      scanner->clearResults();
+      scanBusy = false;
+      scanFinished = false;
     }
-    if (!found) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL to see all BLE devices.\n", (unsigned long)bleRxTotal);
-    else Serial.println("Use: ADD 1 <MAC> (or just ADD 1 if only 1 new tag)");
+    scanReportUntil = nowMs() + 3500;
+    startScanBurst(true, 3000);
+    Serial.println("SCANNING ACTIVE 3.5s (wait)...");
   } else if (line.equalsIgnoreCase("SCANALL")) {
     if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
       rawDumpCount = 0;
       xSemaphoreGive(guard);
     }
+    if (scanner && scanBusy) {
+      scanner->stop();
+      scanner->clearResults();
+      scanBusy = false;
+      scanFinished = false;
+    }
     dumpAllUntil = nowMs() + 4000;
-    if (!scanBusy) startScanBurst(true, 3000);
+    startScanBurst(true, 3000);
     Serial.println("SCANALL 4s...");
   } else if (line.equalsIgnoreCase("LIST")) {
     const uint32_t now = nowMs();
@@ -1043,6 +1046,36 @@ void loop() {
   // 2. USB Serial commands, SCANALL printouts & live heartbeat (only while plugged into PC USB)
   const bool usbAttached = isUsbAttached(now);
   handleSerialCommands();
+  if (scanReportUntil && (int32_t)(now - scanReportUntil) >= 0) {
+    scanReportUntil = 0;
+    int found = 0, newFound = 0;
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
+      for (int i = 0; i < MAX_NEARBY; ++i) {
+        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) {
+          int savedSlot = 0;
+          for (int s = 0; s < MAX_SLOTS; ++s) {
+            if (registered[s][0] && strcasecmp(registered[s], nearby[i].mac) == 0) { savedSlot = s + 1; break; }
+          }
+          if (!savedSlot) ++newFound;
+          if (Serial && Serial.availableForWrite() >= 64) {
+            if (savedSlot) {
+              Serial.printf("TAG [S%d] %s RSSI=%d NAME='%s'\n",
+                            savedSlot, nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
+            } else {
+              Serial.printf("TAG [NEW] %s RSSI=%d NAME='%s'\n",
+                            nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
+            }
+          }
+          ++found;
+        }
+      }
+      xSemaphoreGive(guard);
+    }
+    if (Serial) {
+      if (!found) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL.\n", (unsigned long)bleRxTotal);
+      else Serial.printf("FOUND=%d (NEW=%d). Save with: ADD <1-10> [MAC]\n", found, newFound);
+    }
+  }
   if (dumpAllUntil && (int32_t)(now - dumpAllUntil) >= 0) {
     dumpAllUntil = 0;
     if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1112,9 +1145,20 @@ void loop() {
   const bool scanning = bleInitialized && scanBusy;
   if (!scanning) {
     int regCount = 0;
-    for (int i = 0; i < MAX_SLOTS; ++i) if (registered[i][0]) ++regCount;
+    uint32_t worstAge = 0;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+      if (registered[i][0]) ++regCount;
+      if (tracked[i].active && !tracked[i].missing && tracked[i].lastSeen && (int32_t)(now - tracked[i].lastSeen) > 0) {
+        const uint32_t a = now - tracked[i].lastSeen;
+        if (a > worstAge) worstAge = a;
+      }
+    }
     const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
-    const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive;
+    const bool scanActive = scanReportUntil && (int32_t)(scanReportUntil - now) > 0;
+    // Smart anti-false-alarm check: if any active tag was missed this cycle (AGE >= 50% of missingMs),
+    // run ONE quick passive confirmation scan before sleeping instead of letting it cross missingMs.
+    const bool needConfirmScan = rosterLocked && previousMissing == 0 && worstAge >= (missingMs / 2) && confirmScansThisBoot < 1;
+    const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive || scanActive || needConfirmScan;
     const bool oledReadyForSleep = !oledPresent || oledSleeping;
     const bool canPeriodicSleep =
       USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME &&
@@ -1125,7 +1169,8 @@ void loop() {
       // Enter ultra-low-power periodic Deep Sleep (~0.02 mA); wakes via timer or button
       enterPeriodicSleepWindow(sleepIntervalMs);
     } else if (needsFastScan || (int32_t)(now - lastScanEnd) >= (int32_t)sleepIntervalMs) {
-      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || (usbAttached && regCount == 0);
+      if (needConfirmScan) ++confirmScansThisBoot;
+      const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || scanActive || (usbAttached && regCount == 0);
       startScanBurst(active, SCAN_WINDOW_MS);
       lastScanEnd = nowMs();
     }
