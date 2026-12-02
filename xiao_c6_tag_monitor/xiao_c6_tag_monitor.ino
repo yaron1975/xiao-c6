@@ -125,6 +125,11 @@ struct Tracking {
   uint32_t recoveryStart = 0;
   uint32_t recoveryLast = 0;
   unsigned recoveryCount = 0;
+  uint32_t maxGapMs = 0;
+  uint32_t rxCount = 0;
+  uint32_t drops = 0;
+  uint32_t lostAt = 0;
+  int8_t lastRssi = 0;
 };
 Tracking tracked[MAX_SLOTS];
 
@@ -422,8 +427,8 @@ void initBle() {
   BLEDevice::init("");
   scanner = BLEDevice::getScan();
   scanner->setAdvertisedDeviceCallbacks(&scanCallbacks, true);
-  scanner->setInterval(100);
-  scanner->setWindow(90);
+  scanner->setInterval(80); // 50ms interval / 50ms window = 100% RX duty during scan burst (no blind gaps)
+  scanner->setWindow(80);
   bleInitialized = true;
 }
 
@@ -461,6 +466,7 @@ void startScanBurst(bool activeScan, uint32_t durationMs) {
 void updateTracking() {
   uint32_t seenSnap[MAX_SLOTS] = {};
   bool foundSnap[MAX_SLOTS] = {};
+  int8_t rssiSnap[MAX_SLOTS] = {};
   if (!guard || xSemaphoreTake(guard, 0) != pdTRUE) return;
   for (int i = 0; i < MAX_SLOTS; ++i) {
     if (!registered[i][0]) continue;
@@ -468,6 +474,7 @@ void updateTracking() {
       if (nearby[j].mac[0] && strcasecmp(registered[i], nearby[j].mac) == 0) {
         foundSnap[i] = true;
         seenSnap[i] = nearby[j].seen;
+        rssiSnap[i] = nearby[j].rssi;
         break;
       }
     }
@@ -475,6 +482,8 @@ void updateTracking() {
   xSemaphoreGive(guard);
 
   const uint32_t now = nowMs();
+  const bool usbLog = ENABLE_SERIAL_CONFIG && isUsbAttached(now) && Serial && Serial.availableForWrite() >= 64;
+
   for (int i = 0; i < MAX_SLOTS; ++i) {
     auto& t = tracked[i];
     if (!registered[i][0]) { t = Tracking{}; continue; }
@@ -483,13 +492,23 @@ void updateTracking() {
     const uint32_t seenAt = seenSnap[i];
 
     if (!rosterLocked) {
-      if (found) { t.active = true; t.lastSeen = seenAt; }
+      if (found) {
+        if (!t.active) t.rxCount = 0;
+        t.active = true;
+        if (seenAt != t.lastSeen) ++t.rxCount;
+        t.lastSeen = seenAt;
+        t.lastRssi = rssiSnap[i];
+      }
       continue;
     }
     if (!t.active) continue;
 
     if (found && seenAt != t.lastSeen) {
+      const uint32_t gap = (t.lastSeen && (int32_t)(seenAt - t.lastSeen) > 0) ? (seenAt - t.lastSeen) : 0;
+      if (gap > t.maxGapMs) t.maxGapMs = gap;
       t.lastSeen = seenAt;
+      t.lastRssi = rssiSnap[i];
+      ++t.rxCount;
       if (t.missing) {
         if (!t.recovering || (int32_t)(seenAt - t.recoveryLast) > 2500) {
           t.recovering = true;
@@ -499,18 +518,32 @@ void updateTracking() {
         t.recoveryLast = seenAt;
         ++t.recoveryCount;
         if (t.recoveryCount >= 3 && (int32_t)(seenAt - t.recoveryStart) >= 2000) {
+          const float goneSec = t.lostAt ? ((float)(now - t.lostAt) / 1000.0f) : 0.0f;
           t.missing = false;
           t.recovering = false;
           wakeUi();
+          if (usbLog) {
+            Serial.printf("+++ OK: S%d RETURNED (was lost %.1fs, RSSI=%d)\n",
+                          i + 1, goneSec, (int)t.lastRssi);
+          }
           debugLog("RETURNED S%d\n", i + 1);
         }
       }
     }
 
-    if (!t.missing && (int32_t)(now - t.lastSeen) >= (int32_t)missingMs) {
+    const uint32_t age = (t.lastSeen && (int32_t)(now - t.lastSeen) > 0) ? (now - t.lastSeen) : 0;
+    if (age > t.maxGapMs) t.maxGapMs = age;
+
+    if (!t.missing && age >= missingMs) {
       t.missing = true;
       t.recovering = false;
+      t.lostAt = t.lastSeen;
+      ++t.drops;
       wakeUi();
+      if (usbLog) {
+        Serial.printf("!!! ALERT: S%d LOST (no signal %.1fs, drop #%lu)\n",
+                      i + 1, (float)age / 1000.0f, (unsigned long)t.drops);
+      }
       debugLog("MISSING S%d MAC=%s\n", i + 1, registered[i]);
     }
   }
@@ -518,6 +551,7 @@ void updateTracking() {
   if (!rosterLocked && (int32_t)(now - startupAt) >= (int32_t)STARTUP_MS) {
     rosterLocked = true;
     wakeUi();
+    if (usbLog) Serial.println("--- TRACKING STARTED (15s scan locked) ---");
     debugLog("ACTIVE ROSTER LOCKED\n");
     for (int i = 0; i < MAX_SLOTS; ++i) {
       if (tracked[i].active) debugLog("ACTIVE S%d\n", i + 1);
@@ -765,13 +799,25 @@ void handleSerialCommands() {
     if (!scanBusy) startScanBurst(true, 3000);
     Serial.println("SCANALL 4s...");
   } else if (line.equalsIgnoreCase("LIST")) {
+    const uint32_t now = nowMs();
     for (int i = 0; i < MAX_SLOTS; ++i) {
       if (registered[i][0]) {
-        Serial.printf("S%d %s ACTIVE=%d MISSING=%d\n",
-                      i + 1, registered[i], tracked[i].active ? 1 : 0, tracked[i].missing ? 1 : 0);
+        const uint32_t age = (tracked[i].lastSeen && (int32_t)(now - tracked[i].lastSeen) > 0) ? (now - tracked[i].lastSeen) : 0;
+        Serial.printf("S%d %s %s AGE=%.1fs MAX_GAP=%.1fs RSSI=%d PKTS=%lu DROPS=%lu\n",
+                      i + 1, registered[i],
+                      !tracked[i].active ? "IDLE" : (tracked[i].missing ? "LOST" : "OK"),
+                      (float)age / 1000.0f, (float)tracked[i].maxGapMs / 1000.0f,
+                      (int)tracked[i].lastRssi, (unsigned long)tracked[i].rxCount, (unsigned long)tracked[i].drops);
       }
     }
     Serial.println("END");
+  } else if (line.equalsIgnoreCase("RESETSTATS")) {
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+      tracked[i].maxGapMs = 0;
+      tracked[i].rxCount = 0;
+      tracked[i].drops = 0;
+    }
+    Serial.println("OK STATS RESET");
   } else if (line.startsWith("MISSING ") || line.startsWith("missing ")) {
     int sec = line.substring(8).toInt();
     if (sec >= 3 && sec <= 60) {
@@ -823,7 +869,8 @@ void handleSerialCommands() {
       tracked[idx] = Tracking{};
       tracked[idx].active = true;
       tracked[idx].lastSeen = nowMs();
-      Serial.printf("OK SAVED S%d %s (ACTIVE NOW)\n", idx + 1, registered[idx]);
+      rosterLocked = true;
+      Serial.printf("OK SAVED S%d %s (MONITORING NOW)\n", idx + 1, registered[idx]);
     } else if (mac.length() != 0) {
       Serial.println("ERR FORMAT: ADD <1-10> <AA:BB:CC:DD:EE:FF>");
     }
@@ -838,7 +885,7 @@ void handleSerialCommands() {
       Serial.printf("OK DELETED S%d\n", idx + 1);
     }
   } else {
-    Serial.println("CMDS: STATUS | SCAN | SCANALL | LIST | ADD <1-10> [MAC] | DEL <1-10> | I2C | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
+    Serial.println("CMDS: STATUS | SCAN | SCANALL | LIST | ADD <1-10> [MAC] | DEL <1-10> | RESETSTATS | I2C | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
   }
 }
 
@@ -1012,18 +1059,31 @@ void loop() {
   }
   static uint32_t lastUsbBeat = 0;
   if (ENABLE_SERIAL_CONFIG && usbAttached && Serial && Serial.availableForWrite() >= 64 &&
-      (int32_t)(now - lastUsbBeat) >= 3000) {
+      (int32_t)(now - lastUsbBeat) >= 2000) {
     lastUsbBeat = now;
     int activeCnt = 0, seenCnt = 0;
     for (int i = 0; i < MAX_SLOTS; ++i) if (tracked[i].active) ++activeCnt;
-    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(20)) == pdTRUE) {
-      for (int i = 0; i < MAX_NEARBY; ++i) {
-        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) ++seenCnt;
+    if (activeCnt > 0) {
+      for (int i = 0; i < MAX_SLOTS; ++i) {
+        if (!tracked[i].active) continue;
+        const uint32_t age = (tracked[i].lastSeen && (int32_t)(now - tracked[i].lastSeen) > 0) ? (now - tracked[i].lastSeen) : 0;
+        if (Serial.availableForWrite() >= 64) {
+          Serial.printf("S%d %-4s AGE=%.1fs MAX_GAP=%.1fs RSSI=%d PKTS=%lu DROPS=%lu\n",
+                        i + 1, tracked[i].missing ? "LOST" : "OK",
+                        (float)age / 1000.0f, (float)tracked[i].maxGapMs / 1000.0f,
+                        (int)tracked[i].lastRssi, (unsigned long)tracked[i].rxCount, (unsigned long)tracked[i].drops);
+        }
       }
-      xSemaphoreGive(guard);
+    } else {
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(20)) == pdTRUE) {
+        for (int i = 0; i < MAX_NEARBY; ++i) {
+          if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) ++seenCnt;
+        }
+        xSemaphoreGive(guard);
+      }
+      Serial.printf("ALIVE OLED=%d BLE=%lu SEEN=%d ACTIVE=0 (use SCAN / ADD 1)\n",
+                    oledPresent ? 1 : 0, (unsigned long)bleRxTotal, seenCnt);
     }
-    Serial.printf("ALIVE OLED=%d BLE=%lu SEEN=%d ACTIVE=%d MISSING=0x%X BAT=%.2fV\n",
-                  oledPresent ? 1 : 0, (unsigned long)bleRxTotal, seenCnt, activeCnt, previousMissing, batteryVoltage);
   }
 
   // 3. Tracking & Alarm evaluation
