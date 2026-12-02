@@ -23,6 +23,7 @@
 #include <esp_sleep.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
+#include <driver/usb_serial_jtag.h>
 #include <stdarg.h>
 
 // -------------------- Hardware Pinout (XIAO ESP32-C6) --------------------
@@ -32,6 +33,7 @@ constexpr uint8_t PIN_SDA        = 22; // D4 (Hardware I2C SDA)
 constexpr uint8_t PIN_SCL        = 23; // D5 (Hardware I2C SCL)
 constexpr uint8_t PIN_MOTOR      = 19; // D8 (Vibration motor MOSFET PWM)
 constexpr uint8_t PIN_BUZZER     = 20; // D9 (Piezo buzzer PWM)
+constexpr uint8_t PIN_USER_LED   = 15; // Built-in yellow user LED (active LOW)
 
 // XIAO ESP32-C6 internal RF switch control (DO NOT repurpose GPIO3 / GPIO14)
 constexpr uint8_t PIN_RF_ENABLE  = 3;  // LOW = RF switch ON, HIGH = RF switch OFF
@@ -126,6 +128,7 @@ uint32_t alarmStarted = 0;
 uint8_t motorDuty = 0, buzzerDuty = 0;
 uint32_t lastUi = 0, lastTracking = 0, lastScanEnd = 0;
 bool oledSleeping = false;
+bool oledPresent = false;
 bool bleInitialized = false;
 volatile bool scanBusy = false;
 SemaphoreHandle_t guard = nullptr;
@@ -152,8 +155,25 @@ void setOutputs(uint8_t motor, uint8_t buzzer) {
 
 void stopOutputs() { setOutputs(0, 0); }
 
+bool probeOled() {
+  Wire.setTimeOut(50);
+  const uint8_t addrs[2] = {0x3C, 0x3D};
+  for (uint8_t addr : addrs) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      oled.setI2CAddress(addr << 1);
+      oled.setBusClock(400000);
+      oled.begin();
+      oledPresent = true;
+      return true;
+    }
+  }
+  oledPresent = false;
+  return false;
+}
+
 void setOledSleep(bool sleep) {
-  if (sleep == oledSleeping) return;
+  if (!oledPresent || sleep == oledSleeping) return;
   oled.setPowerSave(sleep ? 1 : 0);
   oledSleeping = sleep;
   debugLog("OLED=%s\n", sleep ? "OFF" : "ON");
@@ -174,6 +194,7 @@ void centeredText(const char* text, int top, int height, const uint8_t* font) {
 }
 
 void screen(const String& a, const String& b, const String& c = "") {
+  if (!oledPresent) return;
   setOledSleep(false);
   const int h = oled.getDisplayHeight();
   const bool large = h >= 60;
@@ -456,6 +477,7 @@ void updateAlarm() {
 }
 
 void trackingScreen() {
+  if (!oledPresent) return;
   const uint32_t now = nowMs();
   int missing[MAX_SLOTS], a = 0, m = 0;
   for (int i = 0; i < MAX_SLOTS; ++i) {
@@ -611,11 +633,22 @@ void handleSerialCommands() {
   if (!line.length()) return;
   wakeUi();
   if (line.equalsIgnoreCase("STATUS")) {
-    Serial.printf("STATUS BAT=%.2fV(%u%%) LOCKED=%d MISSING=0x%X OLED=%s MISS_S=%lu SLEEP_MS=%lu OLEDOFF_S=%lu\n",
+    Serial.printf("STATUS BAT=%.2fV(%u%%) LOCKED=%d MISSING=0x%X OLED=%s USB=%d MISS_S=%lu SLEEP_MS=%lu OLEDOFF_S=%lu\n",
                   batteryVoltage, batteryPercent(), rosterLocked ? 1 : 0,
-                  previousMissing, oledSleeping ? "SLEEP" : "ON",
+                  previousMissing, !oledPresent ? "NONE" : (oledSleeping ? "SLEEP" : "ON"),
+                  usb_serial_jtag_is_connected() ? 1 : 0,
                   (unsigned long)(missingMs / 1000), (unsigned long)sleepIntervalMs,
                   (unsigned long)(oledAutoOffMs / 1000));
+  } else if (line.equalsIgnoreCase("I2C")) {
+    int count = 0;
+    for (uint8_t addr = 1; addr < 127; ++addr) {
+      Wire.beginTransmission(addr);
+      if (Wire.endTransmission() == 0) {
+        Serial.printf("I2C FOUND: 0x%02X\n", addr);
+        ++count;
+      }
+    }
+    if (!count) Serial.println("I2C: NO DEVICE FOUND (check D4=SDA, D5=SCL, 3V3, GND)");
   } else if (line.equalsIgnoreCase("LIST")) {
     for (int i = 0; i < MAX_SLOTS; ++i) {
       if (registered[i][0]) {
@@ -670,7 +703,7 @@ void handleSerialCommands() {
       Serial.printf("OK DELETED S%d\n", idx + 1);
     }
   } else {
-    Serial.println("CMDS: STATUS | LIST | ADD <1-10> <MAC> | DEL <1-10> | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
+    Serial.println("CMDS: STATUS | I2C | LIST | ADD <1-10> <MAC> | DEL <1-10> | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
   }
 }
 
@@ -686,10 +719,18 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
 
+  pinMode(PIN_USER_LED, OUTPUT);
+  // 3 clear boot blinks on built-in yellow LED (GPIO15, active LOW) — runs BEFORE I2C/BLE
+  for (int b = 0; b < 3; ++b) {
+    digitalWrite(PIN_USER_LED, LOW);
+    delay(180);
+    digitalWrite(PIN_USER_LED, HIGH);
+    delay(140);
+  }
   Serial.begin(115200);
   Wire.begin(PIN_SDA, PIN_SCL);
-  oled.setBusClock(400000);
-  oled.begin();
+  probeOled(); // Safe on bare board: skips OLED calls if no display responds at 0x3C/0x3D
+  if (Serial) Serial.printf("XIAO C6 BOOT OK OLED=%d\n", oledPresent ? 1 : 0);
 
   // Require 3-second hold on wake from Deep Sleep (prevents accidental pocket turn-on)
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
@@ -762,8 +803,16 @@ void loop() {
     handleClicks(n);
   }
 
-  // 2. USB Serial commands (if USB connected)
+  // 2. USB Serial commands & live heartbeat (only while plugged into PC USB)
   handleSerialCommands();
+  static uint32_t lastUsbBeat = 0;
+  if (ENABLE_SERIAL_CONFIG && usb_serial_jtag_is_connected() && Serial && (int32_t)(now - lastUsbBeat) >= 3000) {
+    lastUsbBeat = now;
+    int activeCnt = 0;
+    for (int i = 0; i < MAX_SLOTS; ++i) if (tracked[i].active) ++activeCnt;
+    Serial.printf("ALIVE OLED=%d LOCKED=%d ACTIVE=%d MISSING=0x%X BAT=%.2fV\n",
+                  oledPresent ? 1 : 0, rosterLocked ? 1 : 0, activeCnt, previousMissing, batteryVoltage);
+  }
 
   // 3. Tracking & Alarm evaluation
   if ((int32_t)(now - lastTracking) >= 25) {
@@ -791,8 +840,9 @@ void loop() {
   const bool scanning = bleInitialized && scanBusy;
   if (!scanning) {
     const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0;
+    const bool usbAttached = usb_serial_jtag_is_connected();
     const bool canLightSleep =
-      USE_LIGHT_SLEEP && !needsFastScan && view == HOME && !held && clicks == 0 && !Serial.available();
+      USE_LIGHT_SLEEP && !usbAttached && !needsFastScan && view == HOME && !held && clicks == 0 && !Serial.available();
 
     if (canLightSleep && (int32_t)(now - lastScanEnd) >= 20) {
       // Sleep until next scan cycle (wakes instantly on button press)
