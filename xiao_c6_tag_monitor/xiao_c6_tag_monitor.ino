@@ -46,9 +46,9 @@ constexpr uint32_t HOLD_MS              = 3000;
 constexpr uint32_t CLICK_MS             = 450;
 constexpr uint32_t VISIBLE_MS           = 5000;
 constexpr uint32_t STARTUP_MS           = 15000;
-uint32_t           missingMs            = 10000;
-constexpr uint32_t SCAN_WINDOW_MS       = 1100;
-uint32_t           sleepIntervalMs      = 2900;
+uint32_t           missingMs            = 15000;
+constexpr uint32_t SCAN_WINDOW_MS       = 2000;
+uint32_t           sleepIntervalMs      = 4000;
 uint32_t           oledAutoOffMs        = 15000;
 constexpr bool     USE_LIGHT_SLEEP      = true;
 constexpr bool     PASSIVE_TRACKING     = true;
@@ -108,6 +108,14 @@ constexpr int MAX_SLOTS  = 10;
 constexpr int MAX_NEARBY = 40;
 
 char registered[MAX_SLOTS][18] = {};
+uint8_t registeredBin[MAX_SLOTS][6] = {};
+bool registeredBinValid[MAX_SLOTS] = {};
+portMUX_TYPE slotMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t slotRxSeen[MAX_SLOTS] = {};
+volatile uint32_t slotRxTotal[MAX_SLOTS] = {};
+volatile int8_t   slotRxRssi[MAX_SLOTS] = {};
+uint32_t lastProcessedRx[MAX_SLOTS] = {};
+
 struct SeenTag {
   char mac[18];
   char name[20];
@@ -163,6 +171,7 @@ uint32_t lastUsbSeenMs = 0;
 volatile uint32_t bleRxTotal = 0;
 volatile uint32_t dumpAllUntil = 0;
 volatile uint32_t scanReportUntil = 0;
+int addNearSlot = -1;
 constexpr int MAX_RAW_DUMP = 32;
 SeenTag rawDump[MAX_RAW_DUMP] = {};
 int rawDumpCount = 0;
@@ -175,6 +184,15 @@ bool isUsbAttached(uint32_t now) {
     return true;
   }
   return lastUsbSeenMs != 0 && (int32_t)(now - lastUsbSeenMs) < 5000;
+}
+
+bool waitSerialSpace(size_t needed = 64) {
+  if (!Serial) return false;
+  const uint32_t t0 = millis();
+  while ((size_t)Serial.availableForWrite() < needed && (millis() - t0) < 12) {
+    delay(1);
+  }
+  return (size_t)Serial.availableForWrite() >= needed;
 }
 
 float batteryVoltage = 0;
@@ -312,6 +330,56 @@ void updateBattery() {
 }
 
 // -------------------- Tag Matching (CityFinder + iBeacon) ----------------
+static int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+void setRegisteredSlot(int idx, const char* mac) {
+  if (idx < 0 || idx >= MAX_SLOTS) return;
+  if (!mac || !mac[0]) {
+    portENTER_CRITICAL(&slotMux);
+    registeredBinValid[idx] = false;
+    slotRxSeen[idx] = 0;
+    slotRxTotal[idx] = 0;
+    slotRxRssi[idx] = 0;
+    portEXIT_CRITICAL(&slotMux);
+    registered[idx][0] = 0;
+    lastProcessedRx[idx] = 0;
+    return;
+  }
+  snprintf(registered[idx], sizeof(registered[idx]), "%s", mac);
+  uint8_t b[6] = {};
+  bool ok = (strlen(mac) == 17);
+  for (int i = 0; ok && i < 6; ++i) {
+    int hi = hexVal(mac[i * 3]);
+    int lo = hexVal(mac[i * 3 + 1]);
+    if (hi < 0 || lo < 0 || (i < 5 && mac[i * 3 + 2] != ':')) ok = false;
+    else b[i] = (uint8_t)((hi << 4) | lo);
+  }
+  portENTER_CRITICAL(&slotMux);
+  if (ok) {
+    memcpy(registeredBin[idx], b, 6);
+    registeredBinValid[idx] = true;
+  } else {
+    registeredBinValid[idx] = false;
+  }
+  slotRxSeen[idx] = 0;
+  slotRxTotal[idx] = 0;
+  slotRxRssi[idx] = 0;
+  portEXIT_CRITICAL(&slotMux);
+  lastProcessedRx[idx] = 0;
+}
+
+int findRegisteredByBin(const uint8_t raw[6]) {
+  for (int i = 0; i < MAX_SLOTS; ++i) {
+    if (registeredBinValid[i] && memcmp(registeredBin[i], raw, 6) == 0) return i;
+  }
+  return -1;
+}
+
 bool isRegistered(const char* mac) {
   for (int i = 0; i < MAX_SLOTS; ++i) {
     if (registered[i][0] && strcasecmp(registered[i], mac) == 0) return true;
@@ -340,23 +408,54 @@ bool matchesIBeacon(BLEAdvertisedDevice& dev) {
 class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice dev) override {
     ++bleRxTotal;
+    const uint32_t now = nowMs();
+    BLEAddress addrObj = dev.getAddress();
+    const uint8_t* rawMac = reinterpret_cast<const uint8_t*>(addrObj.getNative());
+    const int8_t rssi = (int8_t)dev.getRSSI();
+
+    // Zero-allocation, lock-free fast path for registered tags S1..S10
+    const int regSlot = findRegisteredByBin(rawMac);
+    if (regSlot >= 0) {
+      portENTER_CRITICAL(&slotMux);
+      slotRxSeen[regSlot] = now;
+      slotRxRssi[regSlot] = rssi;
+      slotRxTotal[regSlot] = slotRxTotal[regSlot] + 1;
+      portEXIT_CRITICAL(&slotMux);
+    }
+
+    const bool collectRaw =
+      (dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0) ||
+      (scanReportUntil && (int32_t)(scanReportUntil - now) > 0);
+
+    // During normal locked tracking on HOME, ignore all non-registered devices immediately
+    // to prevent heap churn and keep Bluedroid RX callback sub-microsecond fast.
+    if (rosterLocked && view == HOME && !collectRaw) {
+      return;
+    }
+
     char mac[18];
-    snprintf(mac, sizeof(mac), "%s", dev.getAddress().toString().c_str());
+    snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+             rawMac[0], rawMac[1], rawMac[2], rawMac[3], rawMac[4], rawMac[5]);
 
     String devName = dev.haveName() ? dev.getName() : "";
     const bool isIbc = matchesIBeacon(dev);
-    const uint32_t now = nowMs();
 
-    if (dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0) {
+    if (collectRaw) {
       if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(10)) == pdTRUE) {
-        bool exists = false;
+        int existingIdx = -1;
         for (int i = 0; i < rawDumpCount; ++i) {
-          if (strcasecmp(rawDump[i].mac, mac) == 0) { exists = true; break; }
+          if (strcasecmp(rawDump[i].mac, mac) == 0) { existingIdx = i; break; }
         }
-        if (!exists && rawDumpCount < MAX_RAW_DUMP) {
+        if (existingIdx >= 0) {
+          if (devName.length() && !rawDump[existingIdx].name[0]) {
+            snprintf(rawDump[existingIdx].name, sizeof(rawDump[existingIdx].name), "%s", devName.c_str());
+          }
+          if (isIbc) rawDump[existingIdx].isIBeacon = true;
+          rawDump[existingIdx].rssi = rssi;
+        } else if (rawDumpCount < MAX_RAW_DUMP) {
           snprintf(rawDump[rawDumpCount].mac, sizeof(rawDump[rawDumpCount].mac), "%s", mac);
           snprintf(rawDump[rawDumpCount].name, sizeof(rawDump[rawDumpCount].name), "%s", devName.c_str());
-          rawDump[rawDumpCount].rssi = (int8_t)dev.getRSSI();
+          rawDump[rawDumpCount].rssi = rssi;
           rawDump[rawDumpCount].isIBeacon = isIbc;
           rawDump[rawDumpCount].seen = now;
           ++rawDumpCount;
@@ -365,7 +464,7 @@ class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       }
     }
 
-    const bool known = isRegistered(mac);
+    const bool known = (regSlot >= 0) || isRegistered(mac);
     bool match = known;
     bool ibeacon = isIbc;
 
@@ -398,7 +497,7 @@ class TagScanCallbacks : public BLEAdvertisedDeviceCallbacks {
           snprintf(nearby[found].name, sizeof(nearby[found].name), "%s", devName.c_str());
         }
         nearby[found].seen = now;
-        nearby[found].rssi = (int8_t)dev.getRSSI();
+        nearby[found].rssi = rssi;
         nearby[found].isIBeacon = ibeacon;
       }
       xSemaphoreGive(guard);
@@ -429,8 +528,8 @@ void initBle() {
   BLEDevice::init("");
   scanner = BLEDevice::getScan();
   scanner->setAdvertisedDeviceCallbacks(&scanCallbacks, true);
-  scanner->setInterval(80); // 50ms interval / 50ms window = 100% RX duty during scan burst (no blind gaps)
-  scanner->setWindow(80);
+  scanner->setInterval(100); // 100ms interval / 99ms window = 99% continuous RX + 1ms RF arbiter margin
+  scanner->setWindow(99);
   bleInitialized = true;
 }
 
@@ -467,37 +566,34 @@ void startScanBurst(bool activeScan, uint32_t durationMs) {
 // -------------------- Tracking & Alarm State Machine ---------------------
 void updateTracking() {
   uint32_t seenSnap[MAX_SLOTS] = {};
-  bool foundSnap[MAX_SLOTS] = {};
+  uint32_t rxTotalSnap[MAX_SLOTS] = {};
   int8_t rssiSnap[MAX_SLOTS] = {};
-  if (!guard || xSemaphoreTake(guard, 0) != pdTRUE) return;
+
+  portENTER_CRITICAL(&slotMux);
   for (int i = 0; i < MAX_SLOTS; ++i) {
-    if (!registered[i][0]) continue;
-    for (int j = 0; j < MAX_NEARBY; ++j) {
-      if (nearby[j].mac[0] && strcasecmp(registered[i], nearby[j].mac) == 0) {
-        foundSnap[i] = true;
-        seenSnap[i] = nearby[j].seen;
-        rssiSnap[i] = nearby[j].rssi;
-        break;
-      }
-    }
+    seenSnap[i] = slotRxSeen[i];
+    rxTotalSnap[i] = slotRxTotal[i];
+    rssiSnap[i] = slotRxRssi[i];
   }
-  xSemaphoreGive(guard);
+  portEXIT_CRITICAL(&slotMux);
 
   const uint32_t now = nowMs();
-  const bool usbLog = ENABLE_SERIAL_CONFIG && isUsbAttached(now) && Serial && Serial.availableForWrite() >= 64;
+  const bool usbLog = ENABLE_SERIAL_CONFIG && isUsbAttached(now) && Serial;
 
   for (int i = 0; i < MAX_SLOTS; ++i) {
     auto& t = tracked[i];
-    if (!registered[i][0]) { t = Tracking{}; continue; }
+    if (!registered[i][0]) { t = Tracking{}; lastProcessedRx[i] = 0; continue; }
 
-    const bool found = foundSnap[i];
+    const uint32_t rxDelta = rxTotalSnap[i] - lastProcessedRx[i];
+    const bool gotNewPkt = (rxDelta > 0);
+    if (gotNewPkt) lastProcessedRx[i] = rxTotalSnap[i];
     const uint32_t seenAt = seenSnap[i];
 
     if (!rosterLocked) {
-      if (found) {
+      if (gotNewPkt) {
         if (!t.active) t.rxCount = 0;
         t.active = true;
-        if (seenAt != t.lastSeen) ++t.rxCount;
+        t.rxCount += rxDelta;
         t.lastSeen = seenAt;
         t.lastRssi = rssiSnap[i];
       }
@@ -505,26 +601,27 @@ void updateTracking() {
     }
     if (!t.active) continue;
 
-    if (found && seenAt != t.lastSeen) {
+    if (gotNewPkt) {
       const uint32_t gap = (t.lastSeen && (int32_t)(seenAt - t.lastSeen) > 0) ? (seenAt - t.lastSeen) : 0;
       if (gap > t.maxGapMs) t.maxGapMs = gap;
       t.lastSeen = seenAt;
       t.lastRssi = rssiSnap[i];
-      ++t.rxCount;
+      t.rxCount += rxDelta;
       if (t.missing) {
-        if (!t.recovering || (int32_t)(seenAt - t.recoveryLast) > 2500) {
+        // Recover cleanly after 2 valid packets within 10s (no 2.5s deadlock across gaps/sleep)
+        if (!t.recovering || (int32_t)(seenAt - t.recoveryLast) > 10000) {
           t.recovering = true;
           t.recoveryStart = seenAt;
           t.recoveryCount = 0;
         }
         t.recoveryLast = seenAt;
-        ++t.recoveryCount;
-        if (t.recoveryCount >= 3 && (int32_t)(seenAt - t.recoveryStart) >= 2000) {
+        t.recoveryCount += rxDelta;
+        if (t.recoveryCount >= 2) {
           const float goneSec = t.lostAt ? ((float)(now - t.lostAt) / 1000.0f) : 0.0f;
           t.missing = false;
           t.recovering = false;
           wakeUi();
-          if (usbLog) {
+          if (usbLog && waitSerialSpace(64)) {
             Serial.printf("+++ OK: S%d RETURNED (was lost %.1fs, RSSI=%d)\n",
                           i + 1, goneSec, (int)t.lastRssi);
           }
@@ -542,7 +639,7 @@ void updateTracking() {
       t.lostAt = t.lastSeen;
       ++t.drops;
       wakeUi();
-      if (usbLog) {
+      if (usbLog && waitSerialSpace(64)) {
         Serial.printf("!!! ALERT: S%d LOST (no signal %.1fs, drop #%lu)\n",
                       i + 1, (float)age / 1000.0f, (unsigned long)t.drops);
       }
@@ -553,7 +650,7 @@ void updateTracking() {
   if (!rosterLocked && (int32_t)(now - startupAt) >= (int32_t)STARTUP_MS) {
     rosterLocked = true;
     wakeUi();
-    if (usbLog) Serial.println("--- TRACKING STARTED (15s scan locked) ---");
+    if (usbLog && waitSerialSpace(64)) Serial.println("--- TRACKING STARTED (15s scan locked) ---");
     debugLog("ACTIVE ROSTER LOCKED\n");
     for (int i = 0; i < MAX_SLOTS; ++i) {
       if (tracked[i].active) debugLog("ACTIVE S%d\n", i + 1);
@@ -715,7 +812,7 @@ void handleClicks(unsigned n) {
     if (n == 2) {
       char key[8];
       snprintf(key, sizeof(key), "tag%d", slot + 1);
-      if (prefs.remove(key)) { registered[slot][0] = 0; tracked[slot] = Tracking{}; showNotice("DELETED"); }
+      if (prefs.remove(key)) { setRegisteredSlot(slot, ""); tracked[slot] = Tracking{}; showNotice("DELETED"); }
       else showNotice("SAVE ERROR");
     }
     return;
@@ -745,7 +842,7 @@ void handleClicks(unsigned n) {
   char key[8];
   snprintf(key, sizeof(key), "tag%d", slot + 1);
   if (prefs.putString(key, candidate)) {
-    snprintf(registered[slot], sizeof(registered[slot]), "%s", candidate);
+    setRegisteredSlot(slot, candidate);
     debugLog("SAVED S%d MAC=%s\n", slot + 1, candidate);
     showNotice("SAVED");
   } else {
@@ -778,15 +875,38 @@ void handleSerialCommands() {
     if (!count) Serial.println("I2C: NO DEVICE FOUND (check D4=SDA, D5=SCL, 3V3, GND)");
   } else if (line.equalsIgnoreCase("SCAN")) {
     // Force a 3.5s ACTIVE scan so new unregistered CityFinder tags send their Scan Response name
+    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
+      rawDumpCount = 0;
+      xSemaphoreGive(guard);
+    }
     if (scanner && scanBusy) {
       scanner->stop();
       scanner->clearResults();
       scanBusy = false;
       scanFinished = false;
     }
+    addNearSlot = -1;
     scanReportUntil = nowMs() + 3500;
     startScanBurst(true, 3000);
     Serial.println("SCANNING ACTIVE 3.5s (wait)...");
+  } else if (line.startsWith("ADDNEAR ") || line.startsWith("addnear ")) {
+    int idx = line.substring(8).toInt() - 1;
+    if (idx >= 0 && idx < MAX_SLOTS) {
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
+        rawDumpCount = 0;
+        xSemaphoreGive(guard);
+      }
+      if (scanner && scanBusy) {
+        scanner->stop();
+        scanner->clearResults();
+        scanBusy = false;
+        scanFinished = false;
+      }
+      addNearSlot = idx;
+      scanReportUntil = nowMs() + 3500;
+      startScanBurst(true, 3000);
+      Serial.printf("HOLD TAG NEXT TO BOARD (3.5s) -> saving closest NEW tag to S%d...\n", idx + 1);
+    } else Serial.println("ERR: ADDNEAR <1-10>");
   } else if (line.equalsIgnoreCase("SCANALL")) {
     if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
       rawDumpCount = 0;
@@ -804,7 +924,7 @@ void handleSerialCommands() {
   } else if (line.equalsIgnoreCase("LIST")) {
     const uint32_t now = nowMs();
     for (int i = 0; i < MAX_SLOTS; ++i) {
-      if (registered[i][0]) {
+      if (registered[i][0] && waitSerialSpace(64)) {
         const uint32_t age = (tracked[i].lastSeen && (int32_t)(now - tracked[i].lastSeen) > 0) ? (now - tracked[i].lastSeen) : 0;
         Serial.printf("S%d %s %s AGE=%.1fs MAX_GAP=%.1fs RSSI=%d PKTS=%lu DROPS=%lu\n",
                       i + 1, registered[i],
@@ -813,7 +933,7 @@ void handleSerialCommands() {
                       (int)tracked[i].lastRssi, (unsigned long)tracked[i].rxCount, (unsigned long)tracked[i].drops);
       }
     }
-    Serial.println("END");
+    if (waitSerialSpace(8)) Serial.println("END");
   } else if (line.equalsIgnoreCase("RESETSTATS")) {
     for (int i = 0; i < MAX_SLOTS; ++i) {
       tracked[i].maxGapMs = 0;
@@ -868,7 +988,7 @@ void handleSerialCommands() {
       char key[8];
       snprintf(key, sizeof(key), "tag%d", idx + 1);
       prefs.putString(key, mac);
-      snprintf(registered[idx], sizeof(registered[idx]), "%s", mac.c_str());
+      setRegisteredSlot(idx, mac.c_str());
       tracked[idx] = Tracking{};
       tracked[idx].active = true;
       tracked[idx].lastSeen = nowMs();
@@ -883,12 +1003,12 @@ void handleSerialCommands() {
       char key[8];
       snprintf(key, sizeof(key), "tag%d", idx + 1);
       prefs.remove(key);
-      registered[idx][0] = 0;
+      setRegisteredSlot(idx, "");
       tracked[idx] = Tracking{};
       Serial.printf("OK DELETED S%d\n", idx + 1);
     }
   } else {
-    Serial.println("CMDS: STATUS | SCAN | SCANALL | LIST | ADD <1-10> [MAC] | DEL <1-10> | RESETSTATS | I2C | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
+    Serial.println("CMDS: STATUS | SCAN | SCANALL | LIST | ADD <1-10> [MAC] | ADDNEAR <1-10> | DEL <1-10> | RESETSTATS | I2C | MISSING <sec> | SLEEP <ms> | OLEDOFF <sec>");
   }
 }
 
@@ -988,7 +1108,8 @@ void setup() {
   for (int i = 0; i < MAX_SLOTS; ++i) {
     char key[8];
     snprintf(key, sizeof(key), "tag%d", i + 1);
-    snprintf(registered[i], sizeof(registered[i]), "%s", prefs.getString(key, "").c_str());
+    String saved = prefs.getString(key, "");
+    setRegisteredSlot(i, saved.c_str());
     if (isColdBoot && registered[i][0]) debugLog("REGISTERED S%d %s\n", i + 1, registered[i]);
   }
 
@@ -1048,50 +1169,96 @@ void loop() {
   handleSerialCommands();
   if (scanReportUntil && (int32_t)(now - scanReportUntil) >= 0) {
     scanReportUntil = 0;
-    int found = 0, newFound = 0;
-    if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
-      for (int i = 0; i < MAX_NEARBY; ++i) {
-        if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) {
-          int savedSlot = 0;
-          for (int s = 0; s < MAX_SLOTS; ++s) {
-            if (registered[s][0] && strcasecmp(registered[s], nearby[i].mac) == 0) { savedSlot = s + 1; break; }
+    if (addNearSlot >= 0 && addNearSlot < MAX_SLOTS) {
+      int bestIdx = -1;
+      int8_t bestRssi = -127;
+      char bestMac[18] = {};
+      char bestName[20] = {};
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < rawDumpCount; ++i) {
+          if (!isRegistered(rawDump[i].mac) && rawDump[i].rssi >= -62 && rawDump[i].rssi > bestRssi) {
+            bestRssi = rawDump[i].rssi;
+            bestIdx = i;
+            snprintf(bestMac, sizeof(bestMac), "%s", rawDump[i].mac);
+            snprintf(bestName, sizeof(bestName), "%s", rawDump[i].name);
           }
-          if (!savedSlot) ++newFound;
-          if (Serial && Serial.availableForWrite() >= 64) {
-            if (savedSlot) {
-              Serial.printf("TAG [S%d] %s RSSI=%d NAME='%s'\n",
-                            savedSlot, nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
-            } else {
-              Serial.printf("TAG [NEW] %s RSSI=%d NAME='%s'\n",
-                            nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
+        }
+        xSemaphoreGive(guard);
+      }
+      if (bestIdx >= 0) {
+        char key[8];
+        snprintf(key, sizeof(key), "tag%d", addNearSlot + 1);
+        prefs.putString(key, bestMac);
+        setRegisteredSlot(addNearSlot, bestMac);
+        tracked[addNearSlot] = Tracking{};
+        tracked[addNearSlot].active = true;
+        tracked[addNearSlot].lastSeen = nowMs();
+        tracked[addNearSlot].lastRssi = bestRssi;
+        rosterLocked = true;
+        if (Serial) Serial.printf("OK SAVED S%d %s (RSSI=%d NAME='%s')\n", addNearSlot + 1, bestMac, (int)bestRssi, bestName);
+      } else if (Serial) {
+        Serial.println("ERR: NO CLOSE NEW TAG (RSSI >= -62). Hold tag right next to XIAO and retry ADDNEAR.");
+      }
+      addNearSlot = -1;
+    } else {
+      int found = 0, newFound = 0, otherClose = 0;
+      if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < MAX_NEARBY; ++i) {
+          if (nearby[i].mac[0] && (int32_t)(now - nearby[i].seen) < 15000) {
+            int savedSlot = 0;
+            for (int s = 0; s < MAX_SLOTS; ++s) {
+              if (registered[s][0] && strcasecmp(registered[s], nearby[i].mac) == 0) { savedSlot = s + 1; break; }
+            }
+            if (!savedSlot) ++newFound;
+            if (waitSerialSpace(64)) {
+              if (savedSlot) {
+                Serial.printf("TAG [S%d] %s RSSI=%d NAME='%s'\n",
+                              savedSlot, nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
+              } else {
+                Serial.printf("TAG [NEW] %s RSSI=%d NAME='%s'\n",
+                              nearby[i].mac, (int)nearby[i].rssi, nearby[i].name);
+              }
+            }
+            ++found;
+          }
+        }
+        for (int i = 0; i < rawDumpCount; ++i) {
+          if (!isRegistered(rawDump[i].mac) && rawDump[i].rssi >= -68) {
+            bool alreadyInNearby = false;
+            for (int k = 0; k < MAX_NEARBY; ++k) {
+              if (nearby[k].mac[0] && strcasecmp(nearby[k].mac, rawDump[i].mac) == 0) { alreadyInNearby = true; break; }
+            }
+            if (!alreadyInNearby && waitSerialSpace(64)) {
+              Serial.printf("CLOSE [OTHER] %s RSSI=%d NAME='%s' (use ADD <slot> %s)\n",
+                            rawDump[i].mac, (int)rawDump[i].rssi, rawDump[i].name, rawDump[i].mac);
+              ++otherClose;
             }
           }
-          ++found;
         }
+        xSemaphoreGive(guard);
       }
-      xSemaphoreGive(guard);
-    }
-    if (Serial) {
-      if (!found) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL.\n", (unsigned long)bleRxTotal);
-      else Serial.printf("FOUND=%d (NEW=%d). Save with: ADD <1-10> [MAC]\n", found, newFound);
+      if (waitSerialSpace(64)) {
+        if (!found && !otherClose) Serial.printf("NO MATCHING TAGS (BLE_RX=%lu). Try SCANALL.\n", (unsigned long)bleRxTotal);
+        else Serial.printf("FOUND=%d (NEW=%d, OTHER_CLOSE=%d). Save: ADD <1-10> [MAC] or ADDNEAR <1-10>\n", found, newFound, otherClose);
+      }
     }
   }
   if (dumpAllUntil && (int32_t)(now - dumpAllUntil) >= 0) {
     dumpAllUntil = 0;
     if (guard && xSemaphoreTake(guard, pdMS_TO_TICKS(50)) == pdTRUE) {
       for (int i = 0; i < rawDumpCount; ++i) {
-        if (Serial && Serial.availableForWrite() >= 64) {
+        if (waitSerialSpace(64)) {
           Serial.printf("RAW %s RSSI=%d NAME='%s' IBEACON=%d\n",
                         rawDump[i].mac, (int)rawDump[i].rssi, rawDump[i].name, rawDump[i].isIBeacon ? 1 : 0);
         }
       }
-      if (rawDumpCount == 0 && Serial) Serial.println("SCANALL: 0 DEVICES");
+      if (rawDumpCount == 0 && waitSerialSpace(32)) Serial.println("SCANALL: 0 DEVICES");
       rawDumpCount = 0;
       xSemaphoreGive(guard);
     }
   }
   static uint32_t lastUsbBeat = 0;
-  if (ENABLE_SERIAL_CONFIG && usbAttached && Serial && Serial.availableForWrite() >= 64 &&
+  if (ENABLE_SERIAL_CONFIG && usbAttached && Serial &&
       (int32_t)(now - lastUsbBeat) >= 2000) {
     lastUsbBeat = now;
     int activeCnt = 0, seenCnt = 0;
@@ -1100,7 +1267,7 @@ void loop() {
       for (int i = 0; i < MAX_SLOTS; ++i) {
         if (!tracked[i].active) continue;
         const uint32_t age = (tracked[i].lastSeen && (int32_t)(now - tracked[i].lastSeen) > 0) ? (now - tracked[i].lastSeen) : 0;
-        if (Serial.availableForWrite() >= 64) {
+        if (waitSerialSpace(64)) {
           Serial.printf("S%d %-4s AGE=%.1fs MAX_GAP=%.1fs RSSI=%d PKTS=%lu DROPS=%lu\n",
                         i + 1, tracked[i].missing ? "LOST" : "OK",
                         (float)age / 1000.0f, (float)tracked[i].maxGapMs / 1000.0f,
@@ -1128,6 +1295,8 @@ void loop() {
   if (view == NOTICE && (int32_t)(now - noticeAt) >= 2000) view = HOME;
   if (view != HOME && view != NOTICE && (int32_t)(now - activity) >= 30000) view = HOME;
   updateAlarm();
+  // Blink built-in yellow LED briefly when any tag is LOST so alarm state is visible even without OLED
+  digitalWrite(PIN_USER_LED, (previousMissing && ((now / 150) % 7 == 0)) ? LOW : HIGH);
   if (!held) updateBattery();
 
   // 4. OLED render (10 Hz max when awake)
@@ -1155,9 +1324,9 @@ void loop() {
     }
     const bool dumpActive = dumpAllUntil && (int32_t)(dumpAllUntil - now) > 0;
     const bool scanActive = scanReportUntil && (int32_t)(scanReportUntil - now) > 0;
-    // Smart anti-false-alarm check: if any active tag was missed this cycle (AGE >= 50% of missingMs),
-    // run ONE quick passive confirmation scan before sleeping instead of letting it cross missingMs.
-    const bool needConfirmScan = rosterLocked && previousMissing == 0 && worstAge >= (missingMs / 2) && confirmScansThisBoot < 1;
+    // Smart anti-false-alarm check: if any active tag was missed (AGE >= 50% of missingMs),
+    // run up to 2 quick passive confirmation scans before sleeping instead of letting it cross missingMs.
+    const bool needConfirmScan = rosterLocked && previousMissing == 0 && worstAge >= (missingMs / 2) && confirmScansThisBoot < 2;
     const bool needsFastScan = !rosterLocked || view == ADD || previousMissing != 0 || dumpActive || scanActive || needConfirmScan;
     const bool oledReadyForSleep = !oledPresent || oledSleeping;
     const bool canPeriodicSleep =
@@ -1166,8 +1335,9 @@ void loop() {
       scansCompletedThisBoot >= 1 && oledReadyForSleep;
 
     if (canPeriodicSleep && (int32_t)(now - lastScanEnd) >= 20) {
-      // Enter ultra-low-power periodic Deep Sleep (~0.02 mA); wakes via timer or button
-      enterPeriodicSleepWindow(sleepIntervalMs);
+      // Add small random jitter (0..349ms) to prevent beat-frequency phase-lock with tag adv intervals
+      const uint32_t jitterMs = (uint32_t)(esp_random() % 350U);
+      enterPeriodicSleepWindow(sleepIntervalMs + jitterMs);
     } else if (needsFastScan || (int32_t)(now - lastScanEnd) >= (int32_t)sleepIntervalMs) {
       if (needConfirmScan) ++confirmScansThisBoot;
       const bool active = !rosterLocked || view == ADD || !PASSIVE_TRACKING || dumpActive || scanActive || (usbAttached && regCount == 0);
