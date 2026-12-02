@@ -388,7 +388,7 @@ void enableRfSwitch(bool on) {
 void initBle() {
   if (bleInitialized) return;
   enableRfSwitch(true);
-  delay(50);
+  delay(15);
   BLEDevice::init("");
   scanner = BLEDevice::getScan();
   scanner->setAdvertisedDeviceCallbacks(&scanCallbacks, true);
@@ -397,7 +397,7 @@ void initBle() {
   bleInitialized = true;
 }
 
-void stopBleForDeepSleep() {
+void stopBleForSleep() {
   if (!bleInitialized) return;
   if (scanner && scanBusy) {
     scanner->stop();
@@ -405,10 +405,11 @@ void stopBleForDeepSleep() {
     scanBusy = false;
     scanFinished = false;
   }
-  BLEDevice::deinit(false);
+  BLEDevice::deinit(false); // Shuts down BT controller & radio so Light Sleep drops to ~1 mA
   scanner = nullptr;
   bleInitialized = false;
   enableRfSwitch(false);
+  delay(25); // Allow BLE tasks to finish cleanly before sleep
 }
 
 void startScanBurst(bool activeScan, uint32_t durationMs) {
@@ -568,7 +569,7 @@ void trackingScreen() {
 // -------------------- Deep Sleep & Light Sleep ---------------------------
 void powerOff() {
   stopOutputs();
-  stopBleForDeepSleep();
+  stopBleForSleep();
   screen("OFF", "RELEASE");
   uint32_t since = nowMs();
   while (nowMs() - since < 60) {
@@ -586,21 +587,12 @@ void powerOff() {
 
 void enterLightSleepWindow(uint32_t sleepMs) {
   if (sleepMs < 50) return;
-  if (scanner && scanBusy) {
-    scanner->stop();
-    scanner->clearResults();
-    scanBusy = false;
-    scanFinished = false;
-  }
-  enableRfSwitch(false);
-  delay(5);
+  stopBleForSleep();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)sleepMs * 1000ULL);
   gpio_wakeup_enable((gpio_num_t)PIN_BUTTON, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();
-  enableRfSwitch(true);
-  delay(10);
   // If woken by button press, register activity immediately
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
     wakeUi();
